@@ -19,7 +19,9 @@
 
 import argparse
 import csv
+import json
 import os
+import time
 import re
 import shutil
 import subprocess
@@ -239,6 +241,24 @@ def build_markdown(root, rows, persons, reader):
     for status in ("有素材未剪", "已成片未发布（存片）", "已发布", "空文件夹"):
         lines.append(f"| {status} | {len(by_status.get(status, []))} |")
     lines.append("")
+    # 今日建议：存片先发，未剪按积压最久优先，积压超 7 天单独提醒
+    unedited = sorted(by_status.get("有素材未剪", []),
+                      key=lambda r: r["latest"] or 0)
+    stock = by_status.get("已成片未发布（存片）", [])
+    lines += ["## 今日建议", ""]
+    if stock:
+        lines.append(f"- 存片还有 {len(stock)} 条，优先排发布，别让成片积压。")
+    if unedited:
+        picks = "、".join(f"{r['person']} / {r['topic']}" for r in unedited[:3])
+        lines.append(f"- 今天先剪积压最久的：{picks}。")
+        stale = [r for r in unedited
+                 if r["latest"] and time.time() - r["latest"] > 7 * 86400]
+        if stale:
+            lines.append(f"- 积压超过 7 天未剪：{len(stale)} 个选题，"
+                         "再不剪素材时效就过了。")
+    if not stock and not unedited:
+        lines.append("- 没有存片也没有未剪选题，今天可以拍新素材。")
+    lines.append("")
     for title, status in (("还没剪的选题（有素材未剪）", "有素材未剪"),
                           ("存片清单（已成片未发布）", "已成片未发布（存片）")):
         items = sorted(by_status.get(status, []), key=lambda r: -r["latest"])
@@ -277,6 +297,25 @@ def write_csv(path, rows):
                              r["path"]])
 
 
+def write_json(path, root, rows, persons):
+    data = {
+        "library": str(root),
+        "generated_at": datetime.now().isoformat(timespec="minutes"),
+        "persons": persons,
+        "topics": [{
+            "person": r["person"], "topic": r["topic"], "status": r["status"],
+            "media": r["media"], "images": r["images"], "others": r["others"],
+            "size_bytes": r["size"],
+            "duration_seconds": (None if r["duration"] is None
+                                 else round(r["duration"], 1)),
+            "latest": fmt_time(r["latest"]) if r["latest"] else None,
+            "path": r["path"],
+        } for r in sorted(rows, key=lambda x: (x["person"], x["topic"]))],
+    }
+    Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                          encoding="utf-8")
+
+
 def cmd_scan(args):
     root = Path(args.library).expanduser()
     if not root.is_dir():
@@ -291,6 +330,10 @@ def cmd_scan(args):
     csv_path = out_dir / f"素材库索引-{stamp}.csv"
     md_path.write_text(build_markdown(root, rows, persons, reader), encoding="utf-8")
     write_csv(csv_path, rows)
+    json_path = None
+    if args.json:
+        json_path = out_dir / f"素材库索引-{stamp}.json"
+        write_json(json_path, root, rows, persons)
     counts = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -299,6 +342,8 @@ def cmd_scan(args):
         print(f"  {status}：{counts.get(status, 0)} 个")
     print(f"Markdown 报告：{md_path}")
     print(f"CSV 明细：{csv_path}")
+    if json_path:
+        print(f"JSON 明细：{json_path}")
     return 0
 
 
@@ -389,6 +434,8 @@ def main(argv=None):
     parser.add_argument("library", nargs="?", help="素材库根目录路径")
     parser.add_argument("--out", help="报告输出目录，默认 ./素材索引输出")
     parser.add_argument("--no-duration", action="store_true", help="不读取视频时长，扫描更快")
+    parser.add_argument("--json", action="store_true",
+                        help="同时输出 JSON 明细，方便接 AI 或自己的脚本")
     args = parser.parse_args(argv)
     if not args.library:
         parser.print_help()
